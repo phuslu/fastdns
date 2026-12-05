@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 )
@@ -157,52 +158,147 @@ func (d *TCPDialer) release(conn net.Conn, err error) {
 	d.Put(conn)
 }
 
+// tcpConn is a pooled wrapper that connects lazily on the first Write. Until
+// then there is no underlying stream, so every net.Conn method is defined on
+// the wrapper itself instead of being promoted from a nil Conn: deadlines are
+// kept and applied once connected, and Read, Close and the address methods
+// return without touching the stream. Any I/O error closes the stream and the
+// next Write reconnects, so a wrapper put back after a failure stays usable.
 type tcpConn struct {
 	net.Conn
 	ctx    context.Context
 	dialer *TCPDialer
 	buffer []byte
+	broken atomic.Bool
+
+	readDeadline  time.Time
+	writeDeadline time.Time
 }
 
 // Write ensures the underlying TCP or TLS connection is ready and sends the framed payload.
 func (c *tcpConn) Write(b []byte) (int, error) {
-	if c.Conn == nil {
+	if c.Conn == nil || c.broken.Load() {
+		if c.Conn != nil {
+			_ = c.Conn.Close()
+			c.Conn = nil
+		}
+		c.broken.Store(false)
 		// Dial with the query context so cancellation interrupts the lazy connect.
 		ctx := c.ctx
 		if ctx == nil {
 			ctx = context.Background()
 		}
+		// A write deadline set before connecting bounds the connect as well.
+		dialer := &net.Dialer{Timeout: c.dialer.Timeout, Deadline: c.writeDeadline}
+		var conn net.Conn
 		var err error
 		if c.dialer.TLSConfig != nil {
-			c.Conn, err = (&tls.Dialer{NetDialer: &net.Dialer{Timeout: c.dialer.Timeout}, Config: c.dialer.TLSConfig}).DialContext(ctx, "tcp", c.dialer.Addr.String())
+			conn, err = (&tls.Dialer{NetDialer: dialer, Config: c.dialer.TLSConfig}).DialContext(ctx, "tcp", c.dialer.Addr.String())
 		} else {
-			c.Conn, err = (&net.Dialer{Timeout: c.dialer.Timeout}).DialContext(ctx, "tcp", c.dialer.Addr.String())
+			conn, err = dialer.DialContext(ctx, "tcp", c.dialer.Addr.String())
 		}
 		if err != nil {
 			return 0, err
 		}
+		if !c.readDeadline.IsZero() {
+			_ = conn.SetReadDeadline(c.readDeadline)
+		}
+		if !c.writeDeadline.IsZero() {
+			_ = conn.SetWriteDeadline(c.writeDeadline)
+		}
+		c.Conn = conn
 	}
 
 	n := len(b)
 	c.buffer = append(c.buffer[:0], byte(n>>8), byte(n&0xFF))
 	c.buffer = append(c.buffer, b...)
-	_, err := c.Conn.Write(c.buffer)
-	return n, err
+	if _, err := c.Conn.Write(c.buffer); err != nil {
+		c.fail()
+		return 0, err
+	}
+	return n, nil
 }
 
-// Read reads a framed DNS response from the TCP connection into b.
-func (c *tcpConn) Read(b []byte) (n int, err error) {
-	c.buffer = c.buffer[:cap(c.buffer)]
-	n, err = c.Conn.Read(c.buffer)
-	if err != nil {
-		return
+// Read reads one framed DNS response from the TCP connection into b. The frame
+// is read in full even when the stream delivers it in pieces; a frame larger
+// than b fails with io.ErrShortBuffer.
+func (c *tcpConn) Read(b []byte) (int, error) {
+	if c.Conn == nil {
+		return 0, net.ErrClosed
 	}
-	m := int(c.buffer[0])<<8 | int(c.buffer[1])
-	if m+2 != n {
-		return 0, ErrInvalidAnswer
+	hdr := c.buffer[:2]
+	if _, err := io.ReadFull(c.Conn, hdr); err != nil {
+		c.fail()
+		return 0, err
 	}
-	copy(b, c.buffer[2:n])
-	return n - 2, nil
+	m := int(hdr[0])<<8 | int(hdr[1])
+	if m > len(b) {
+		c.fail()
+		return 0, io.ErrShortBuffer
+	}
+	if _, err := io.ReadFull(c.Conn, b[:m]); err != nil {
+		c.fail()
+		return 0, err
+	}
+	return m, nil
+}
+
+// fail closes a stream left mid-frame or timed out, so it is never reused.
+func (c *tcpConn) fail() {
+	_ = c.Conn.Close()
+	c.broken.Store(true)
+}
+
+// Close closes the underlying stream, if any; the next Write reconnects.
+func (c *tcpConn) Close() error {
+	if c.Conn == nil {
+		return nil
+	}
+	c.broken.Store(true)
+	return c.Conn.Close()
+}
+
+// LocalAddr returns the local address, or an empty one before connecting.
+func (c *tcpConn) LocalAddr() net.Addr {
+	if c.Conn == nil {
+		return &net.TCPAddr{}
+	}
+	return c.Conn.LocalAddr()
+}
+
+// RemoteAddr returns the remote address, or the dialer's before connecting.
+func (c *tcpConn) RemoteAddr() net.Addr {
+	if c.Conn == nil {
+		return c.dialer.Addr
+	}
+	return c.Conn.RemoteAddr()
+}
+
+// SetDeadline sets both deadlines, applying them once connected.
+func (c *tcpConn) SetDeadline(t time.Time) error {
+	c.readDeadline, c.writeDeadline = t, t
+	if c.Conn == nil {
+		return nil
+	}
+	return c.Conn.SetDeadline(t)
+}
+
+// SetReadDeadline sets the read deadline, applying it once connected.
+func (c *tcpConn) SetReadDeadline(t time.Time) error {
+	c.readDeadline = t
+	if c.Conn == nil {
+		return nil
+	}
+	return c.Conn.SetReadDeadline(t)
+}
+
+// SetWriteDeadline sets the write deadline, applying it once connected.
+func (c *tcpConn) SetWriteDeadline(t time.Time) error {
+	c.writeDeadline = t
+	if c.Conn == nil {
+		return nil
+	}
+	return c.Conn.SetWriteDeadline(t)
 }
 
 // HTTPDialer is a custom dialer for creating HTTP connections.

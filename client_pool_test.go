@@ -1,10 +1,12 @@
 package fastdns
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -285,4 +287,152 @@ func readTCPQuery(c net.Conn) []byte {
 		return nil
 	}
 	return buf
+}
+
+// TestTCPConnBeforeConnect verifies that a pooled TCP wrapper, which connects
+// lazily on the first Write, can be used through the whole net.Conn interface
+// before that without dereferencing its nil stream.
+func TestTCPConnBeforeConnect(t *testing.T) {
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
+	d := &TCPDialer{Addr: addr, MaxConns: 1}
+	conn, err := d.DialContext(context.Background(), "tcp", "")
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer d.Put(conn)
+
+	deadline := time.Now().Add(time.Second)
+	for name, set := range map[string]func(time.Time) error{
+		"SetDeadline":      conn.SetDeadline,
+		"SetReadDeadline":  conn.SetReadDeadline,
+		"SetWriteDeadline": conn.SetWriteDeadline,
+	} {
+		if err := set(deadline); err != nil {
+			t.Errorf("%s before connect: %v", name, err)
+		}
+	}
+	if got := conn.RemoteAddr(); got.String() != addr.String() {
+		t.Errorf("RemoteAddr before connect = %v, want %v", got, addr)
+	}
+	if got := conn.LocalAddr(); got == nil {
+		t.Error("LocalAddr before connect = nil")
+	}
+	if _, err := conn.Read(make([]byte, 512)); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("Read before connect = %v, want net.ErrClosed", err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Errorf("Close before connect: %v", err)
+	}
+}
+
+// TestTCPConnDeadlineBeforeWrite verifies that a read deadline set before the
+// lazy connect still bounds the Read after it.
+func TestTCPConnDeadlineBeforeWrite(t *testing.T) {
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		// Read the query and never answer.
+		if c, err := ln.Accept(); err == nil {
+			defer c.Close()
+			readTCPQuery(c)
+			_, _ = io.Copy(io.Discard, c)
+		}
+	}()
+
+	d := &TCPDialer{Addr: ln.Addr().(*net.TCPAddr), MaxConns: 1}
+	conn, err := d.DialContext(context.Background(), "tcp", "")
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer d.Put(conn)
+
+	if err := conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	if _, err := conn.Write([]byte("query")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	start := time.Now()
+	if _, err := conn.Read(make([]byte, 512)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("Read = %v, want os.ErrDeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Read returned after %v, deadline was not applied", elapsed)
+	}
+}
+
+// TestTCPConnReadsWholeFrame verifies that Read assembles a frame delivered in
+// pieces and larger than the wrapper's own buffer, that a frame larger than the
+// caller's buffer fails, and that a wrapper put back after that failure
+// reconnects on its next Write.
+func TestTCPConnReadsWholeFrame(t *testing.T) {
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	defer ln.Close()
+
+	payload := make([]byte, 3000)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	frame := append([]byte{byte(len(payload) >> 8), byte(len(payload))}, payload...)
+
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				for readTCPQuery(c) != nil {
+					// Split the frame inside the length prefix and the payload.
+					for _, part := range [][]byte{frame[:1], frame[1:100], frame[100:]} {
+						if _, err := c.Write(part); err != nil {
+							return
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+				}
+				<-stop
+			}()
+		}
+	}()
+
+	d := &TCPDialer{Addr: ln.Addr().(*net.TCPAddr), MaxConns: 1}
+	exchange := func(size int) ([]byte, error) {
+		conn, err := d.DialContext(context.Background(), "tcp", "")
+		if err != nil {
+			return nil, err
+		}
+		defer d.Put(conn)
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := conn.Write([]byte("query")); err != nil {
+			return nil, err
+		}
+		b := make([]byte, size)
+		n, err := conn.Read(b)
+		return b[:n], err
+	}
+
+	got, err := exchange(4096)
+	if err != nil {
+		t.Fatalf("read whole frame: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("read %d bytes, want the %d byte payload", len(got), len(payload))
+	}
+	if _, err := exchange(512); !errors.Is(err, io.ErrShortBuffer) {
+		t.Fatalf("read into short buffer = %v, want io.ErrShortBuffer", err)
+	}
+	// The stream was left mid-frame, so the wrapper must reconnect.
+	if got, err := exchange(4096); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("read after reconnect: %d bytes, %v", len(got), err)
+	}
 }
